@@ -126,7 +126,7 @@
       <dependency>
         <groupId>org.silverpeas</groupId>
         <artifactId>silverpeas-test-dependencies-bom</artifactId>
-        <version>${silverpeas.bom.version}</version>
+        <version>${silverpeas.test.bom.version}</version>
         <type>pom</type>
         <scope>import</scope>
       </dependency>
@@ -142,6 +142,8 @@
     <!-- property used by the CI to both deploy a build version and release the next stable version -->
     <next.release>2.1</next.release>
     <silverpeas.bom.version>2.1-SNAPSHOT</silverpeas.bom.version>
+    <!-- the BOM of the test dependencies can be set apart from the other one by the PR builds -->
+    <silverpeas.test.bom.version>${silverpeas.bom.version}</silverpeas.test.bom.version>
     <maven.compiler.release>21</maven.compiler.release>
     <surefire.version>3.5.2</surefire.version>
     <wagon.version>3.5.3</wagon.version>
