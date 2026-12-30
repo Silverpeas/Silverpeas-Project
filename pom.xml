@@ -147,7 +147,7 @@
     <maven.compiler.release>21</maven.compiler.release>
     <surefire.version>3.5.2</surefire.version>
     <wagon.version>3.5.3</wagon.version>
-    <wildfly.version>39.0.1.Final</wildfly.version>
+    <wildfly.version>42.0.0.Final</wildfly.version>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
     <netbeans.hint.license>agpl30</netbeans.hint.license>
@@ -377,7 +377,7 @@
                    referring RESTEasy types that are absent from the classpath of the plugin -->
               <groupId>org.jboss.resteasy</groupId>
               <artifactId>resteasy-core</artifactId>
-              <version>6.2.14.Final</version>
+              <version>7.0.5.Final</version>
             </dependency>
           </dependencies>
         </plugin>
