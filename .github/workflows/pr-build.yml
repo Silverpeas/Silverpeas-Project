@@ -1,0 +1,207 @@
+# Builds a pull request of the parent POM of the Silverpeas projects.
+#
+# When the title of the pull request starts with a Redmine ticket or a label (Feature #15535 ...,
+# [Jakarta EE 11] ...), the project is built with the version <next.release>-<key> (for example
+# 2.1-feature15535), and each of both BOMs, silverpeas-dependencies-bom and
+# silverpeas-test-dependencies-bom, is taken from the artifacts published by the build of its open
+# pull request with the same key, if any. While such a build is running, or if it has failed before
+# publishing them, this one fails: the build of the BOM reruns it once its artifacts are published.
+# A BOM without such a pull request is taken at the version of the parent POM produced by the last
+# successful build of the Jenkins job AUTODEPLOY_JOB (Silverpeas_Master_AutoDeploy for master; to
+# set to Silverpeas_Stable_AutoDeploy in a stable branch), with which the BOMs are also published.
+#
+# The artifacts it produces, with those of the BOMs, are then published as the artifact
+# maven-artifacts of the run for the dependent projects, whose pull requests about the same
+# development are then rerun to be built against them.
+#
+# The CI scripts are the ones of Silverpeas-Core (.github/ci), at the ref CI_SCRIPTS_REF. The
+# secret SILVERPEAS_CI_TOKEN, a token with the actions:read permission on the repositories of the
+# BOMs and the actions:write permission on the dependent repositories, is used to fetch the
+# artifacts of the BOMs (the token of the workflow otherwise) and to rerun the dependent builds
+# (they aren't rerun without it, as for the pull requests coming from a fork).
+name: PR build
+
+on:
+  pull_request:
+
+concurrency:
+  group: pr-build-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CI_SCRIPTS_REF: master
+  AUTODEPLOY_JOB: Silverpeas_Master_AutoDeploy
+  CI: .ci/.github/ci
+
+jobs:
+  upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      key: ${{ steps.versions.outputs.key }}
+      version: ${{ steps.versions.outputs.version }}
+      bom-version: ${{ steps.versions.outputs.bom-version }}
+      test-bom-version: ${{ steps.versions.outputs.test-bom-version }}
+      fetched: ${{ steps.versions.outputs.fetched }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the CI scripts
+        uses: actions/checkout@v4
+        with:
+          repository: Silverpeas/Silverpeas-Core
+          ref: ${{ env.CI_SCRIPTS_REF }}
+          path: .ci
+          sparse-checkout: .github/ci
+
+      - name: Compute the versions to build against
+        id: versions
+        env:
+          GH_TOKEN: ${{ secrets.SILVERPEAS_CI_TOKEN || github.token }}
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          next_release=$(sed -n 's:.*<next.release>\(.*\)</next.release>.*:\1:p' pom.xml | head -n 1)
+          key=$(node "$CI/pr-version.cjs" key "$TITLE")
+          version=$(node "$CI/pr-version.cjs" version "$next_release" "$TITLE")
+          # both BOMs are independent upstream projects: each of them is looked for such a pull
+          # request
+          if [[ -n $key ]]; then
+            "$CI/fetch-upstream.sh" "$key" pr-build.yml upstream/dependencies \
+              Silverpeas/silverpeas-dependencies-bom
+            "$CI/fetch-upstream.sh" "$key" pr-build.yml upstream/test-dependencies \
+              Silverpeas/silverpeas-test-dependencies-bom
+          fi
+          # a BOM is taken at its version in the fetched artifacts, at the version of the parent
+          # POM of the last build of Silverpeas otherwise
+          version_of_bom() {
+            local archived
+            archived=$("$CI/archived-version.sh" "upstream/$1/maven-artifacts.tar.gz" \
+              "org/silverpeas/silverpeas-$1-bom")
+            if [[ -n $archived ]]; then
+              echo "$archived"
+            else
+              "$CI/autodeploy-version.sh" "$AUTODEPLOY_JOB" parent
+            fi
+          }
+          bom_version=$(version_of_bom dependencies)
+          test_bom_version=$(version_of_bom test-dependencies)
+          {
+            compgen -G 'upstream/*/maven-artifacts.tar.gz' > /dev/null && echo "fetched=true"
+            echo "key=$key"
+            echo "version=$version"
+            echo "bom-version=$bom_version"
+            echo "test-bom-version=$test_bom_version"
+          } >> "$GITHUB_OUTPUT"
+          echo "Version of the artifacts: '${version:-unchanged}', of the BOM of the dependencies:" \
+            "'$bom_version', of the BOM of the test dependencies: '$test_bom_version'"
+
+      - name: Pass the artifacts of the BOMs to the build
+        if: steps.versions.outputs.fetched == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-maven-artifacts
+          path: upstream/*/maven-artifacts.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+  build:
+    needs: upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: silverpeas/silverbuild:latest
+      # the workspace mounted by the runner isn't writable by the silverbuild user of the image
+      options: --user root
+    outputs:
+      published: ${{ steps.publish.outcome == 'success' }}
+    env:
+      # the runner sets HOME to /github/home: the Maven settings of the image have to be given
+      MAVEN_ARGS: --batch-mode --no-transfer-progress --settings /home/silverbuild/.m2/settings.xml
+      # Maven takes the home directory of the user (root) from the system, not from HOME
+      MAVEN_LOCAL_REPOSITORY: /root/.m2/repository
+      VERSION: ${{ needs.upstream.outputs.version }}
+      BOM_VERSION: ${{ needs.upstream.outputs.bom-version }}
+      TEST_BOM_VERSION: ${{ needs.upstream.outputs.test-bom-version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the CI scripts
+        uses: actions/checkout@v4
+        with:
+          repository: Silverpeas/Silverpeas-Core
+          ref: ${{ env.CI_SCRIPTS_REF }}
+          path: .ci
+          sparse-checkout: .github/ci
+
+      - name: Get the artifacts of the BOMs
+        if: needs.upstream.outputs.fetched == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: upstream-maven-artifacts
+          path: ${{ runner.temp }}/upstream
+
+      - name: Install the artifacts of the BOMs
+        if: needs.upstream.outputs.fetched == 'true'
+        run: |
+          mkdir -p "$MAVEN_LOCAL_REPOSITORY"
+          # a single archive is downloaded at the root of the directory, two in their own folder
+          find "$RUNNER_TEMP/upstream" -name maven-artifacts.tar.gz \
+            -exec tar -xzf {} -C "$MAVEN_LOCAL_REPOSITORY" \;
+
+      - name: Set the versions
+        run: |
+          sed -i -e "s|<silverpeas.bom.version>[^<]*</silverpeas.bom.version>|<silverpeas.bom.version>$BOM_VERSION</silverpeas.bom.version>|" \
+            -e "s|<silverpeas.test.bom.version>[^<]*</silverpeas.test.bom.version>|<silverpeas.test.bom.version>$TEST_BOM_VERSION</silverpeas.test.bom.version>|" \
+            pom.xml
+          if [[ -n $VERSION ]]; then
+            mvn versions:set -DgenerateBackupPoms=false -DnewVersion="$VERSION"
+          fi
+
+      - name: Build
+        run: mvn -U clean install -Djava.awt.headless=true
+
+      - name: Pack the artifacts for the dependent projects
+        if: env.VERSION != ''
+        # the BOMs of a pull request about the same development share the version of the project
+        run: '"$CI/pack-maven-artifacts.sh" "$VERSION" maven-artifacts.tar.gz'
+
+      - name: Publish the artifacts for the dependent projects
+        id: publish
+        if: env.VERSION != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: maven-artifacts
+          path: maven-artifacts.tar.gz
+          retention-days: 14
+          compression-level: 0
+
+  rerun-downstream:
+    needs: [upstream, build]
+    if: ${{ !cancelled() && needs.build.outputs.published == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the CI scripts
+        uses: actions/checkout@v4
+        with:
+          repository: Silverpeas/Silverpeas-Core
+          ref: ${{ env.CI_SCRIPTS_REF }}
+          path: .ci
+          sparse-checkout: .github/ci
+
+      - name: Rerun the builds of the dependent pull requests
+        env:
+          GH_TOKEN: ${{ secrets.SILVERPEAS_CI_TOKEN }}
+          KEY: ${{ needs.upstream.outputs.key }}
+        run: |
+          if [[ -z $GH_TOKEN ]]; then
+            echo "::notice::No SILVERPEAS_CI_TOKEN: the builds of the dependent pull requests about '$KEY' aren't rerun"
+            exit 0
+          fi
+          "$CI/rerun-downstream.sh" "$KEY" pr-build.yml Silverpeas/Silverpeas-Core \
+            Silverpeas/Silverpeas-Components Silverpeas/Silverpeas-Looks
